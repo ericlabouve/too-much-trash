@@ -715,6 +715,9 @@ final class AccountSession: ObservableObject {
     }
 
     private var hasExpiredConfirmedFullRecording: Bool {
+        if let owner = sourceOwnerDirectory, derivedSqueezes.contains(where: {
+            $0.local_hidden && FileManager.default.fileExists(atPath: SqueezeReferenceFiles.materialized(owner, $0.id).path)
+        }) { return true }
         if derivedSqueezes.contains(where: { !$0.local_hidden && $0.uploaded_at.map { Date().timeIntervalSince($0) >= 24 * 3600 } == true }) { return true }
         return fullFolders.contains { folder in
             let ack = folder.appendingPathComponent("uploaded.json")
@@ -724,10 +727,10 @@ final class AccountSession: ObservableObject {
     private func clearConfirmedFullRecordings() async throws {
         if let owner = sourceOwnerDirectory {
             let active = await BackgroundUploads.shared.activeCaptureIDs()
-            for var stored in try SqueezeReferenceFiles.load(owner) where !stored.local_hidden && !active.contains(stored.reference.recording_id) {
+            for var stored in try SqueezeReferenceFiles.load(owner) where !active.contains(stored.reference.recording_id) {
                 let uploadedExpired = stored.synced && stored.uploaded_at.map { Date().timeIntervalSince($0) >= 24 * 3600 } == true
                 let abandonedExpired = !stored.synced && !FileManager.default.fileExists(atPath: SqueezeReferenceFiles.source(owner, stored.reference.recording_id).path) && Date().timeIntervalSince1970 - stored.reference.created_at >= 72 * 3600
-                if uploadedExpired || abandonedExpired {
+                if stored.local_hidden || uploadedExpired || abandonedExpired {
                     stored.local_hidden = true; try SqueezeReferenceFiles.save(stored, owner: owner)
                     let cache = SqueezeReferenceFiles.materialized(owner, stored.id)
                     if FileManager.default.fileExists(atPath: cache.path) { try FileManager.default.removeItem(at: cache) }

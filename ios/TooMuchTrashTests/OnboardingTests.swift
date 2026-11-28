@@ -1250,3 +1250,27 @@ extension OnboardingTests {
         XCTAssertTrue(api.deletedFullIDs.isEmpty)
     }
 }
+
+
+extension OnboardingTests {
+    func testRetentionRetriesRemovingAlreadyHiddenDerivedCache() async throws {
+        let api = StubAPI(), vault = MemoryVault(), root = queueDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try seed(api, vault)
+        let session = try account(api, vault, queue: CaptureQueue(directory: root))
+        await session.bootstrap()
+        let owner = try XCTUnwrap(session.sourceOwnerDirectory)
+        let ref = SqueezeReference(id: UUID(), recording_id: UUID(), cleanup_session_id: nil,
+            source: "primary", created_at: 1000, press: 10, release: 11, start: 7, end: 14, reason: nil)
+        try SqueezeReferenceFiles.save(StoredSqueeze(reference: ref, local_hidden: true, materialized: true), owner: owner)
+        let cache = SqueezeReferenceFiles.materialized(owner, ref.id)
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try Data([1]).write(to: cache.appendingPathComponent("video.mp4"))
+        session.refreshFullRecordings(); session.resume()
+        let cleanup = try XCTUnwrap(session.checkRetention())
+        await cleanup.value
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
+        XCTAssertTrue(try SqueezeReferenceFiles.load(owner)[0].local_hidden)
+        XCTAssertEqual(api.uploadCalls, 0)
+    }
+}
