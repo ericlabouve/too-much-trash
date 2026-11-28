@@ -164,8 +164,11 @@ cleanup walk only if none is active. Opening the camera never starts it. Confirm
 remains active, and another full recording can join it. Cancel keeps recording.
 Dashboard remains accessible during full recording and includes a confirmed Stop
 control. Opening it keeps foreground video/sensor capture running; iOS background
-or interruption still ends camera capture automatically. Volume holds continue to make ordinary pre/hold/post-roll episodes
-without stopping the full session. Full sessions preserve consecutive 960×720 MP4
+or interruption still ends camera capture automatically. With a backend advertising
+`squeeze_reference_contract_version: 1`, volume holds create stable squeeze views
+of the full source, without duplicate video/sensor exports or uploads. Outside
+full capture (or with an older server) they create ordinary pre/hold/post-roll
+episodes. See [the source/reference contract](../backend/source-recordings.md). Full sessions preserve consecutive 960×720 MP4
 parts (no audio), IMU, poses/intrinsics, manual reference callbacks, independent
 model predictions, diagnostics and `session.json`. Native monotonic timestamps
 map parts and streams; file boundaries do not reset the model. There is no total

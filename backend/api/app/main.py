@@ -22,6 +22,8 @@ from app.db import database
 from app.enrollment_limit import require_enrollment_permit
 from app.onboarding import fail, require_installation, router as onboarding_router
 from app.episode_transfer import check_quota, router as episode_transfer_router, sweep_expired
+from app.recording_reads import router as recording_reads_router
+from app.squeeze_references import router as squeeze_router
 from app.cleanup_sessions import router as cleanup_router
 from app.continuous_transfer import router as continuous_router, sweep_staging
 from app.video_deletion import reject_deleted_video, router as video_deletion_router, sweep_deletions
@@ -30,6 +32,8 @@ app = FastAPI(title="Too Much Trash API", version="0.2.0")
 app.include_router(admin_router)
 app.include_router(onboarding_router)
 app.include_router(continuous_router)
+app.include_router(squeeze_router)
+app.include_router(recording_reads_router)
 app.include_router(cleanup_router)
 app.include_router(episode_transfer_router)
 app.include_router(video_deletion_router)

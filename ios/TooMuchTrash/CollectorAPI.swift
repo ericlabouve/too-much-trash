@@ -80,6 +80,7 @@ protocol CollectorAPI {
                 progress: @escaping @MainActor @Sendable (Int64, Int64) -> Void) async throws -> MediaReceipt
     func uploaded(captureID: UUID, token: String) async throws -> MediaReceipt
     func deleteVideo(captureID: UUID, token: String) async throws
+    func deleteSqueeze(squeezeID: UUID, token: String) async throws
     func deleteContinuous(recordingID: UUID, token: String) async throws
     func endSession(refreshToken: String) async throws -> EndSessionReceipt
     func media(id: UUID, token: String) async throws -> MediaReceipt
@@ -94,7 +95,7 @@ protocol CollectorAPI {
 
 struct CleanupSessionReceipt: Decodable { let session_id: UUID; let revision: Int; let saved: Bool }
 
-struct ContinuousReceipt: Codable {
+struct ContinuousReceipt: Codable, Equatable {
     let recording_id: UUID
     let bundle_sha256: String
     let size_bytes: Int64
@@ -122,6 +123,7 @@ extension CollectorAPI {
         try await upload(file: file, token: token)
     }
     func uploaded(captureID: UUID, token: String) async throws -> MediaReceipt { throw ClientError.missingMedia }
+    func deleteSqueeze(squeezeID: UUID, token: String) async throws { throw ClientError.developmentRequired }
     func deleteVideo(captureID: UUID, token: String) async throws { throw ClientError.developmentRequired }
     func deleteContinuous(recordingID: UUID, token: String) async throws { throw ClientError.developmentRequired }
     func endSession(refreshToken: String) async throws -> EndSessionReceipt { throw ClientError.configuration }
@@ -200,16 +202,39 @@ final class LiveCollectorAPI: CollectorAPI {
         guard result.deleted, result.client_capture_id == captureID else { throw ClientError.invalidResponse }
     }
 
+    func deleteSqueeze(squeezeID: UUID, token: String) async throws {
+        struct Ack: Decodable { let squeeze_id: UUID; let excluded: Bool }
+        var request = URLRequest(url: configuration.endpoint("api/v1/squeezes/\(squeezeID.uuidString)"))
+        request.httpMethod = "DELETE"; request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await deletionRequest(request)
+        guard response.url == request.url else { throw ClientError.invalidResponse }
+        let ack: Ack = try decode(data, response, expected: 200)
+        guard ack.squeeze_id == squeezeID, ack.excluded else { throw ClientError.invalidResponse }
+    }
+
     func deleteContinuous(recordingID: UUID, token: String) async throws {
         struct Deletion: Decodable { let recording_id: UUID; let deleted: Bool }
         var request = URLRequest(url: configuration.endpoint("api/v1/continuous/\(recordingID.uuidString)"))
         request.httpMethod = "DELETE"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let (data, response) = try await deletionRequest(request)
-        guard response.url == request.url else { throw ClientError.invalidResponse }
-        let result: Deletion = try decode(data, response, expected: 200)
-        guard result.deleted, result.recording_id == recordingID else { throw ClientError.invalidResponse }
+        let deadline = Date().addingTimeInterval(600)
+        while true {
+            try Task.checkCancellation()
+            let (data, response) = try await deletionRequest(request)
+            guard response.url == request.url else { throw ClientError.invalidResponse }
+            if response.statusCode == 202 {
+                struct Pending: Decodable { let recording_id: UUID; let preserving: Bool; let deleted: Bool }
+                let pending: Pending = try decode(data, response, expected: 202)
+                guard pending.recording_id == recordingID, pending.preserving, !pending.deleted else { throw ClientError.invalidResponse }
+                guard Date() < deadline else { throw URLError(.timedOut) }
+                try await Task.sleep(for: .seconds(1))
+                continue
+            }
+            let result: Deletion = try decode(data, response, expected: 200)
+            guard result.deleted, result.recording_id == recordingID else { throw ClientError.invalidResponse }
+            return
+        }
     }
 
     private func deletionRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -671,6 +696,7 @@ final class LiveCollectorAPI: CollectorAPI {
             case 422: throw ClientError.validation
             case 404: throw ClientError.missingMedia
             case 403 where code == "development_required": throw ClientError.developmentRequired
+            case 409 where code == "source_preservation_failed": throw ClientError.sourcePreservation
             case 409 where code == "capture_processing": throw ClientError.captureProcessing
             case 409 where code == "transfer_incomplete": throw ClientError.server
             case 409: throw ClientError.idempotencyConflict

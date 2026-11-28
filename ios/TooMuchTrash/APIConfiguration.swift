@@ -142,10 +142,11 @@ enum ClientError: Error, Equatable {
     case rateLimited(TimeInterval)
     case quotaExceeded, missingMedia, validation, unsupportedMedia, uploadEmpty
     case idempotencyConflict
-    case captureProcessing, developmentRequired
+    case captureProcessing, developmentRequired, sourcePreservation
 
     var message: String {
         switch self {
+        case .sourcePreservation: return "Could not preserve all squeeze recordings. The full recording is retained; please retry."
         case .configuration: return "Enter separate HTTPS server origins without paths, passwords, queries, or fragments."
         case .storage: return "Secure storage is unavailable. Unlock the iPhone and retry."
         case .invalidResponse: return "The server response could not be verified. Please retry."
@@ -179,6 +180,7 @@ struct Installation: Codable, Equatable {
     var episodeContractVersion: Int?
     var cleanupSessionContractVersion: Int?
     var continuousRecordingContractVersion: Int?
+    var squeezeReferenceContractVersion: Int?
     var developmentContinuousDeleteVersion: Int?
     var resumableEpisodeContractVersion: Int?
     var developmentSession: Bool?
@@ -190,6 +192,7 @@ struct Installation: Codable, Equatable {
         case mediaContractVersion = "media_contract_version"
         case episodeContractVersion = "episode_contract_version"
         case cleanupSessionContractVersion = "cleanup_session_contract_version"
+        case squeezeReferenceContractVersion = "squeeze_reference_contract_version"
         case continuousRecordingContractVersion = "continuous_recording_contract_version"
         case developmentContinuousDeleteVersion = "development_continuous_delete_version"
         case resumableEpisodeContractVersion = "resumable_episode_contract_version"

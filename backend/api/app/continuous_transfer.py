@@ -144,7 +144,11 @@ def finish(recording: UUID, installation=Depends(require_installation)):
                     fail(409, "transfer_corrupt", "Stored file failed verification")
                 target.seek(0)
                 if name == "session.json":
-                    validate_manifest(target.read(), recording, row["files"]); target.seek(0)
+                    data = target.read()
+                    validate_manifest(data, recording, row["files"])
+                    from app.squeeze_references import register
+                    register(c, owner["id"], recording, json.loads(data))
+                    target.seek(0)
                 # Deterministic, immutable destination; retries after uncertain DB commits are safe.
                 client.upload_fileobj(target, BUCKET, f"continuous/{owner['id']}/{recording}/files/{name}")
         c.execute("UPDATE continuous_recordings SET complete=true,completed_at=now() WHERE installation_id=%s AND id=%s", (owner["id"], recording))
@@ -157,6 +161,11 @@ def sweep_staging():
     """Owner-locked cleanup; final copies survive and expired retries can restart."""
     from app.main import storage, BUCKET
     sweep_full_deletions()
+    with database() as c:
+        queued=c.execute("SELECT installation_id,id FROM continuous_recordings WHERE deletion_requested AND deletion_error IS NULL").fetchall()
+    for item in queued: schedule_parent_deletion(item["installation_id"],item["id"])
+    from app.squeeze_references import cleanup_excluded
+    cleanup_excluded()
     with database() as c:
         owners = c.execute("SELECT DISTINCT installation_id FROM continuous_recordings WHERE complete OR expires_at < now()").fetchall()
     for item in owners:
@@ -204,8 +213,7 @@ def sweep_full_deletions():
             logging.getLogger(__name__).exception("Full-recording deletion will retry")
 
 
-@router.delete("/{recording}", dependencies=[Depends(require_development_keys)])
-def delete_full(recording: UUID, installation=Depends(require_installation)):
+def delete_full_now(recording, installation):
     owner_id = installation["id"]
     with database() as c:
         owner = owner_locked(c, installation)
@@ -214,6 +222,9 @@ def delete_full(recording: UUID, installation=Depends(require_installation)):
         tombstone = c.execute("SELECT 1 FROM continuous_deletions WHERE installation_id=%s AND recording_id=%s", (owner_id, recording)).fetchone()
         if not tombstone:
             row = row_locked(c, owner_id, recording)
+            from app.squeeze_references import materialize
+            for child in c.execute("SELECT * FROM continuous_squeezes WHERE installation_id=%s AND recording_id=%s AND NOT excluded FOR UPDATE", (owner_id,recording)).fetchall():
+                materialize(c, owner_id, child)
             keys = []
             for name, descriptor in row["files"].items():
                 keys.append(f"continuous/{owner_id}/{recording}/files/{name}")
@@ -224,3 +235,55 @@ def delete_full(recording: UUID, installation=Depends(require_installation)):
             # Deliberately preserve captures, walk metadata and cumulative usage counters.
     finish_full_deletion(owner_id, recording)
     return {"recording_id": recording, "deleted": True}
+
+
+# Rare explicit parent deletions may preserve many clips; keep HTTP requests short.
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
+from fastapi.responses import JSONResponse
+_delete_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="preserve-squeezes")
+_delete_lock = Lock()
+_delete_jobs = set()
+
+def schedule_parent_deletion(owner, recording):
+    identity=(owner,recording)
+    with _delete_lock:
+        if identity in _delete_jobs: return
+        _delete_jobs.add(identity)
+    def work():
+        try: delete_full_now(recording,{"id":owner})
+        except Exception as error:
+            with database() as c:
+                c.execute("UPDATE continuous_recordings SET deletion_error=%s WHERE installation_id=%s AND id=%s",(type(error).__name__,owner,recording))
+            logging.getLogger(__name__).exception("Parent source retained after preservation failure")
+        finally:
+            with _delete_lock: _delete_jobs.discard(identity)
+    _delete_pool.submit(work)
+
+@router.delete("/{recording}", dependencies=[Depends(require_development_keys)])
+def delete_full(recording: UUID, installation=Depends(require_installation)):
+    owner=installation
+    if owner.get("development_key_id") is None:
+        # Internal callers can supply an ID only; resolve through the same owner validation.
+        with database() as c: owner=owner_locked(c,installation)
+    if owner["development_key_id"] is None: fail(403,"development_required","Development login required")
+    with _delete_lock:
+        running=(owner["id"],recording) in _delete_jobs
+    if running:
+        return JSONResponse({"recording_id":str(recording),"deleted":False,"preserving":True},status_code=202)
+    error=False
+    with database() as c:
+        row=c.execute("SELECT * FROM continuous_recordings WHERE installation_id=%s AND id=%s",(owner["id"],recording)).fetchone()
+        if row:
+            error=row["deletion_error"] is not None
+            if error: c.execute("UPDATE continuous_recordings SET deletion_error=NULL WHERE installation_id=%s AND id=%s",(owner["id"],recording))
+            pending=c.execute("SELECT 1 FROM continuous_squeezes WHERE installation_id=%s AND recording_id=%s AND NOT excluded AND materialized IS NULL LIMIT 1",(owner["id"],recording)).fetchone()
+            if pending and not error and not row["deletion_requested"]:
+                claim=c.execute("SELECT id FROM continuous_recordings WHERE installation_id=%s AND id=%s FOR UPDATE SKIP LOCKED",(owner["id"],recording)).fetchone()
+                if claim: c.execute("UPDATE continuous_recordings SET deletion_requested=true WHERE installation_id=%s AND id=%s",(owner["id"],recording))
+        else: pending=None
+    if error: fail(409,"source_preservation_failed","Could not preserve dependent squeeze clips; source retained")
+    if pending:
+        schedule_parent_deletion(owner["id"],recording)
+        return JSONResponse({"recording_id":str(recording),"deleted":False,"preserving":True},status_code=202)
+    return delete_full_now(recording,installation)

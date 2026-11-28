@@ -121,10 +121,17 @@ struct ContentView: View {
             account.prepareFullRecordings()
             do { try camera.configure(directory: directory) }
             catch { return }
+            camera.configureSourceReferences(account.installation?.squeezeReferenceContractVersion == 1)
             camera.applyCameraConfiguration(account.cameraSettings.configuration)
             camera.setCleanupSession(account.cleanup.activeID)
             account.cleanup.resumeRouteIfRequested()
             await camera.activate()
+        }
+        .task {
+            while !Task.isCancelled {
+                account.refreshFullRecordings()
+                do { try await Task.sleep(for: .seconds(1)) } catch { break }
+            }
         }
         .onReceive(account.cameraSettings.$configuration) { value in
             cameraConfiguration = value

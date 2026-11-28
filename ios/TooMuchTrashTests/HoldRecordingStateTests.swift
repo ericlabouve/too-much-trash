@@ -94,6 +94,24 @@ final class HoldRecordingStateTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: journal.directory.appendingPathComponent("recovery.json").path))
     }
     #if DEBUG
+    func testFullRecordingCoordinatorCreatesReferencesInsteadOfDuplicateEpisodeMedia() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = try EpisodeCaptureEngine(ownerDirectory: root)
+        engine.debugActivateForSyntheticFrames()
+        engine.setFullRecording(true); engine.debugDrainState()
+        let press = ProcessInfo.processInfo.systemUptime
+        engine.reference(source: "volume", phase: "press", time: press)
+        engine.press("volume", at: press)
+        engine.reference(source: "volume", phase: "release", time: press + 0.1)
+        engine.release("volume", at: press + 0.1); engine.debugDrainState()
+        let entries = try SqueezeReferenceFiles.load(root)
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries.first?.reference.release, press + 0.1)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: root.path).contains { $0.hasPrefix("episode-") })
+        engine.stop(reason: "test_end"); engine.debugDrainState()
+    }
     func testSyntheticCaptureCoordinatorFinalizesAnEpisode() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -316,9 +334,48 @@ final class HoldRecordingStateTests: XCTestCase {
         await fulfillment(of: [done], timeout: 20)
         let ordered = segments.sorted { $0.firstTimestamp < $1.firstTimestamp }
         XCTAssertEqual(ordered.reduce(0) { $0 + $1.frameCount }, 80)
+        for part in ordered {
+            let pts = try XCTUnwrap(part.framePresentationTimes)
+            XCTAssertEqual(pts.count, part.frameTimestamps.count)
+            for (native, media) in zip(part.frameTimestamps, pts) {
+                // MP4 edit lists may offset the first presented sample. Preserve that actual
+                // offset in the map; verify cadence rather than assuming PTS starts at zero.
+                XCTAssertEqual(native - part.firstTimestamp, media - pts[0], accuracy: 0.002)
+            }
+        }
+        let attachment = XCTAttachment(data: try Data(contentsOf: ordered[0].url), uniformTypeIdentifier: "public.mpeg-4")
+        attachment.name = "source-timing.mp4"; attachment.lifetime = .keepAlways; add(attachment)
+        let mapAttachment = XCTAttachment(data: try JSONSerialization.data(withJSONObject: ["pts": ordered[0].framePresentationTimes!, "uptime": ordered[0].frameTimestamps]), uniformTypeIdentifier: "public.json")
+        mapAttachment.name = "source-timing.json"; mapAttachment.lifetime = .keepAlways; add(mapAttachment)
         let result = try await EpisodeVideoAssembler.assemble(segments: ordered, start: 10,
             end: 10 + 79.0 / 59.94, output: directory.appendingPathComponent("joined.mp4"))
-        XCTAssertTrue(result.gaps.isEmpty, "Contiguous accepted source frames must not be classified as missing")
+        XCTAssertTrue(result.gaps.isEmpty, "Contiguous accepted source frames must not be classified as missing: \(result.gaps)")
+        XCTAssertEqual(try XCTUnwrap(result.videoFrameMap).count, 80)
+        let capture = try ContinuousCapture(owner: directory, start: 7)
+        for part in ordered { try capture.segment(part) }
+        try capture.reference(source: "primary", phase: "press", time: 10)
+        try capture.reference(source: "primary", phase: "release", time: 10.3)
+        try capture.append(["timestamp": 10.5], stream: "imu", time: 10.5)
+        try capture.append(["timestamp": 10.5], stream: "poses", time: 10.5)
+        try capture.stop(at: 13.3, pending: [], reason: "test")
+        XCTAssertTrue(try capture.finishIfReady())
+        let stored = try XCTUnwrap(SqueezeReferenceFiles.load(directory).first)
+        let preserved = try await SqueezeReferenceFiles.preserve(owner: directory, stored: stored)
+        XCTAssertTrue(preserved.materialized)
+        let derived = SqueezeReferenceFiles.materialized(directory, stored.id)
+        let document = try JSONSerialization.jsonObject(with: Data(contentsOf: derived.appendingPathComponent("manifest.json"))) as! [String: Any]
+        XCTAssertEqual((document["video_frame_map"] as? [[String: Double]])?.count, 80)
+        try FileManager.default.removeItem(at: capture.directory)
+        let independent = AVURLAsset(url: derived.appendingPathComponent("video.mp4"))
+        let readable = try await independent.load(.isPlayable)
+        XCTAssertTrue(readable)
+        let reused = try await SqueezeReferenceFiles.preserve(owner: directory, stored: preserved)
+        XCTAssertTrue(reused.materialized)
+        try FileManager.default.removeItem(at: derived.appendingPathComponent("video.mp4"))
+        do {
+            _ = try await SqueezeReferenceFiles.preserve(owner: directory, stored: preserved)
+            XCTFail("A missing retained dependency must block parent deletion")
+        } catch { }
         let asset = AVURLAsset(url: result.url)
         let audio = try await asset.loadTracks(withMediaType: .audio)
         XCTAssertTrue(audio.isEmpty)

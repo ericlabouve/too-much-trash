@@ -52,6 +52,7 @@ struct SessionDashboard: View {
                         FullSessionRecordingControl(active: camera.fullRecording, changing: camera.fullRecordingChanging, ready: false,
                                                     start: {}, stop: { camera.setFullRecording(false) })
                     }
+                    if account.isDeletingCapture { ProgressView("Preparing retained recordings…") }
                     SyncIndicator(account: account, queue: queue)
                     if !account.fullRecordings.isEmpty {
                         Text("Full Session Recordings").font(.headline)
@@ -91,10 +92,10 @@ struct SessionDashboard: View {
                         LazyVGrid(columns: columns, spacing: 14) {
                             ForEach(account.currentCaptures.reversed()) { capture in
                                 SessionVideoTile(capture: capture, file: queue.file(for: capture),
-                                                 uploading: account.uploadProgress[capture.id] != nil,
+                                                 uploading: account.progressFor(capture) != nil,
                                                  stopPlayback: account.isEndingSession,
                                                  canDelete: account.canDeleteLocalCapture,
-                                                 showsBackendDelete: account.supportsBackendVideoDeletion && capture.receipt?.clientCaptureID == capture.id) { fromBackend in
+                                                 showsBackendDelete: account.supportsBackendVideoDeletion && capture.isSynced, referenceOwner: account.sourceOwnerDirectory) { fromBackend in
                                     captureToDelete = capture
                                     deleteFromBackend = fromBackend
                                     confirmDelete = true
@@ -138,7 +139,7 @@ struct SessionDashboard: View {
                     Task { if await account.endSession() { dismiss() } }
                 }
             } message: { Text(account.endSessionWarning) }
-            .alert(deleteFromBackend ? "Delete here and backend?" : "Delete video from this iphone",
+            .alert(deleteFromBackend ? "Delete here and backend?" : captureToDelete?.squeeze != nil ? "Delete squeeze clip?" : "Delete video from this iphone",
                    isPresented: $confirmDelete, presenting: captureToDelete) { capture in
                 Button("Cancel", role: .cancel) {}
                 Button("Delete", role: .destructive) {
@@ -155,8 +156,9 @@ struct SessionDashboard: View {
                         }
                     }
                 }
-            } message: { _ in
-                if deleteFromBackend { Text("This permanently removes the video from this iPhone and the backend.") }
+            } message: { capture in
+                if capture.squeeze != nil { Text("The full recording will be kept.") }
+                else if deleteFromBackend { Text("This permanently removes the video from this iPhone and the backend.") }
             }
             .alert(deleteFromBackend ? "Delete here and backend?" : "Delete video from this iphone",
                    isPresented: $confirmFullDelete, presenting: fullToDelete) { full in
@@ -215,9 +217,9 @@ private struct FullRecordingDetail: View {
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 14) {
                         ForEach(account.squeezeRecordings(in: full).reversed()) { capture in
                             SessionVideoTile(capture: capture, file: queue.file(for: capture),
-                                uploading: account.uploadProgress[capture.id] != nil, stopPlayback: account.isEndingSession,
+                                uploading: account.progressFor(capture) != nil, stopPlayback: account.isEndingSession,
                                 canDelete: account.canDeleteLocalCapture,
-                                showsBackendDelete: account.supportsBackendVideoDeletion && capture.receipt?.clientCaptureID == capture.id) {
+                                showsBackendDelete: account.supportsBackendVideoDeletion && capture.isSynced, referenceOwner: account.sourceOwnerDirectory) {
                                     onDelete(capture, $0)
                                 }
                         }
@@ -263,6 +265,7 @@ private struct SessionVideoTile: View {
     let stopPlayback: Bool
     let canDelete: Bool
     let showsBackendDelete: Bool
+    var referenceOwner: URL? = nil
     let onDelete: (Bool) -> Void
     @State private var player: AVPlayer?
 
@@ -277,9 +280,9 @@ private struct SessionVideoTile: View {
             HStack {
                 Text(capture.createdAt ?? .distantPast, style: .time).font(.caption)
                 Spacer()
-                Image(systemName: capture.receipt != nil ? "checkmark.circle.fill" : capture.uploadBlocked != nil ? "exclamationmark.triangle" : uploading ? "arrow.up.circle" : "clock")
-                    .foregroundStyle(capture.receipt != nil ? .green : .secondary)
-                    .accessibilityLabel(capture.receipt != nil ? "Synced" : capture.uploadBlocked ?? (uploading ? "Uploading" : "Pending"))
+                Image(systemName: capture.isSynced ? "checkmark.circle.fill" : capture.uploadBlocked != nil ? "exclamationmark.triangle" : uploading ? "arrow.up.circle" : "clock")
+                    .foregroundStyle(capture.isSynced ? .green : .secondary)
+                    .accessibilityLabel(capture.isSynced ? "Synced" : capture.uploadBlocked ?? (uploading ? "Uploading" : "Pending"))
             }.padding(.horizontal, 10).padding(.bottom, 10)
         }
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
@@ -293,7 +296,18 @@ private struct SessionVideoTile: View {
                     .disabled(!canDelete)
             }
         }
-        .task { if player == nil { player = AVPlayer(url: file) } }
+        .task(id: capture.squeeze) {
+            if let stored = capture.squeeze, let owner = referenceOwner {
+                do {
+                    if let end = stored.reference.end {
+                        let wait = max(0, end - ProcessInfo.processInfo.systemUptime + 1.2)
+                        if wait < 5 { try await Task.sleep(for: .seconds(wait)) }
+                    }
+                    player?.pause()
+                    player = AVPlayer(playerItem: try await SqueezeReferenceFiles.playerItem(owner: owner, stored: stored))
+                } catch { player = nil }
+            } else if player == nil { player = AVPlayer(url: file) }
+        }
         .onDisappear { player?.pause() }
         .onChange(of: stopPlayback) { _, stop in if stop { player?.pause() } }
     }

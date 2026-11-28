@@ -52,6 +52,8 @@ final class AccountSession: ObservableObject {
     private var lastCatalogCheck: Date?
     @Published private(set) var fullRecordingUploadMessage = ""
     @Published private(set) var fullRecordings: [FullSessionRecording] = []
+    @Published private(set) var derivedSqueezes: [StoredSqueeze] = []
+    @Published private(set) var fullUploadProgress: [UUID: Double] = [:]
     private var preparedFullOwners = Set<URL>()
     private var cleanupSyncing = false
     private var lastCleanupSync = Date.distantPast
@@ -370,7 +372,14 @@ final class AccountSession: ObservableObject {
 
     var currentCaptures: [QueuedCapture] {
         guard let configuration, let credential else { return [] }
-        return queue.matching(origin: configuration.publicOrigin, installationID: credential.installationID)
+        let ordinary = queue.matching(origin: configuration.publicOrigin, installationID: credential.installationID)
+        let derived = derivedSqueezes.filter { stored in !stored.local_hidden && !stored.backend_excluded && !ordinary.contains(where: { $0.id == stored.id }) }
+        return ordinary + derived.map { stored in
+            QueuedCapture(id: stored.id, filename: "squeeze-\(stored.id.uuidString.lowercased()).mov", origin: configuration.publicOrigin.absoluteString,
+                          installationID: credential.installationID, createdAt: Date(timeIntervalSince1970: stored.reference.created_at),
+                          uploadConfirmedAt: stored.uploaded_at, sizeBytes: 0, isIncomplete: stored.reference.reason != nil,
+                          fullSessionRecordingID: stored.reference.recording_id, squeeze: stored)
+        }
     }
 
     func uploadPending() async {
@@ -403,7 +412,7 @@ final class AccountSession: ObservableObject {
                 try Task.checkCancellation()
                 guard !isEndingSession, mayStartUpload else { return false }
                 let eligible = pendingCaptures.filter { capture in
-                    guard capture.uploadBlocked == nil else { return false }
+                    guard capture.squeeze == nil, capture.uploadBlocked == nil else { return false }
                     if let finalAttemptID { return capture.id == finalAttemptID }
                     return !capture.isExpired(at: Date())
                 }
@@ -515,14 +524,22 @@ final class AccountSession: ObservableObject {
         try queue.record(receipt, for: capture.id)
     }
 
-    var pendingCaptures: [QueuedCapture] { currentCaptures.filter { $0.receipt == nil } }
+    var pendingCaptures: [QueuedCapture] { currentCaptures.filter { !$0.isSynced } }
     var unsyncedVideoCount: Int {
         guard let configuration, let credential else { return pendingCaptures.count }
         return pendingCaptures.count + queue.untrackedVideoCount(origin: configuration.publicOrigin, installationID: credential.installationID)
     }
     var syncProgress: Double {
         let count = currentCaptures.count
-        return count == 0 ? 1 : min(1, (Double(count - pendingCaptures.count) + uploadProgress.values.reduce(0, +)) / Double(count))
+        return count == 0 ? 1 : min(1, (Double(count - pendingCaptures.count) + pendingCaptures.reduce(0) { $0 + (progressFor($1) ?? 0) }) / Double(count))
+    }
+    func progressFor(_ capture: QueuedCapture) -> Double? {
+        if let ref = capture.squeeze { return fullUploadProgress[ref.reference.recording_id] }
+        return uploadProgress[capture.id]
+    }
+    var sourceOwnerDirectory: URL? {
+        guard let owner = captureOwner else { return nil }
+        return try? queue.recordingDirectory(origin: owner.origin, installationID: owner.installationID)
     }
     var estimatedUploadTime: String {
         guard !pendingCaptures.contains(where: { $0.uploadBlocked != nil }) else { return "Some videos need attention. Time remaining unknown." }
@@ -558,6 +575,22 @@ final class AccountSession: ObservableObject {
     func refreshFullRecordings() {
         let values = fullFolders.compactMap(FullSessionRecording.read).sorted { $0.createdAt > $1.createdAt }
         if fullRecordings != values { fullRecordings = values }
+        guard let directory = sourceOwnerDirectory else { derivedSqueezes = []; return }
+        do {
+            var references = try SqueezeReferenceFiles.load(directory)
+            for i in references.indices where !references[i].synced {
+                let ack = SqueezeReferenceFiles.source(directory, references[i].reference.recording_id).appendingPathComponent("uploaded.json")
+                if let data = try? Data(contentsOf: ack), let receipt = try? JSONDecoder().decode(ContinuousReceipt.self, from: data),
+                   receipt.complete, receipt.recording_id == references[i].reference.recording_id,
+                   SqueezeReferenceFiles.isCanonical(references[i].reference, owner: directory) {
+                    references[i].source_receipt = receipt
+                    references[i].uploaded_at = (try? ack.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date()
+                    try SqueezeReferenceFiles.save(references[i], owner: directory)
+                }
+            }
+            if references != derivedSqueezes { derivedSqueezes = references }
+            if let owner = captureOwner { WatchBridge.record(currentCaptures, owner: owner) }
+        } catch { fullRecordingUploadMessage = "Squeeze metadata needs attention; source recordings retained." }
     }
 
     var fullRecordingGroups: [FullRecordingGroup] {
@@ -582,6 +615,30 @@ final class AccountSession: ObservableObject {
         isDeletingCapture = true
         defer { isDeletingCapture = false; refreshFullRecordings(); kickUploads() }
         guard !(await BackgroundUploads.shared.activeCaptureIDs()).contains(id) else { return retry }
+        // Preserve local dependent clips before deleting their only local source.
+        do {
+            if let directory = sourceOwnerDirectory {
+                for child in derivedSqueezes where child.reference.recording_id == id && !child.local_hidden && !child.backend_excluded {
+                    var preserved = try await SqueezeReferenceFiles.preserve(owner: directory, stored: child)
+                    if !full.uploaded {
+                        let ref = child.reference
+                        guard let end = ref.end, end - ref.start <= 30, let owner = captureOwner else { throw ClientError.storage }
+                        let from = SqueezeReferenceFiles.materialized(directory, child.id)
+                        let target = directory.appendingPathComponent("episode-\(child.id.uuidString.lowercased())")
+                        let total = try ["video.mp4", "imu.jsonl", "poses.jsonl", "manifest.json"].reduce(Int64(0)) { total, name in
+                            let bytes = try from.appendingPathComponent(name).resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                            guard bytes > 0 else { throw ClientError.storage }; return total + Int64(bytes)
+                        }
+                        guard total <= EpisodeJournal.maximumEpisodeBytes else { throw ClientError.uploadTooLarge }
+                        try FileManager.default.moveItem(at: from, to: target)
+                        do { try queue.enqueueEpisode(folder: target, id: child.id, origin: owner.origin, installationID: owner.installationID) }
+                        catch { try? FileManager.default.moveItem(at: target, to: from); throw error }
+                        preserved.local_hidden = true
+                        try SqueezeReferenceFiles.save(preserved, owner: directory)
+                    }
+                }
+            }
+        } catch { return "Could not preserve all squeeze recordings. The full recording is retained." }
         if fromBackend {
             guard let api else { return ClientError.network.message }
             do { try await authorized { try await api.deleteContinuous(recordingID: id, token: $0) } }
@@ -622,9 +679,12 @@ final class AccountSession: ObservableObject {
             try Task.checkCancellation()
             let id = UUID(uuidString: String(folder.lastPathComponent.dropFirst(11)))!
             fullRecordingUploadMessage = "Uploading full recording…"
+            fullUploadProgress[id] = 0
+            defer { fullUploadProgress[id] = nil; refreshFullRecordings() }
             do {
                 let receipt = try await authorized { token in
                     try await api.uploadContinuous(directory: folder, recordingID: id, token: token) { [weak self] sent, total in
+                        self?.fullUploadProgress[id] = total > 0 ? Double(sent) / Double(total) : 0
                         self?.fullRecordingUploadMessage = "Full recording: \(total > 0 ? Int(Double(sent) / Double(total) * 100) : 0)% uploaded"
                     }
                 }
@@ -642,6 +702,7 @@ final class AccountSession: ObservableObject {
                     // This was the final receipt-first/resumable attempt; no OS transfer
                     // may still own the files when the original retention policy runs.
                     try FileManager.default.removeItem(at: folder)
+                    try await clearConfirmedFullRecordings()
                     fullRecordingUploadMessage = "Expired full recording cleared after its final sync attempt."
                     continue
                 }
@@ -654,12 +715,25 @@ final class AccountSession: ObservableObject {
     }
 
     private var hasExpiredConfirmedFullRecording: Bool {
-        fullFolders.contains { folder in
+        if derivedSqueezes.contains(where: { !$0.local_hidden && $0.uploaded_at.map { Date().timeIntervalSince($0) >= 24 * 3600 } == true }) { return true }
+        return fullFolders.contains { folder in
             let ack = folder.appendingPathComponent("uploaded.json")
             return (try? ack.resourceValues(forKeys: [.contentModificationDateKey])).flatMap(\.contentModificationDate).map { Date().timeIntervalSince($0) >= 24 * 3600 } ?? false
         }
     }
     private func clearConfirmedFullRecordings() async throws {
+        if let owner = sourceOwnerDirectory {
+            let active = await BackgroundUploads.shared.activeCaptureIDs()
+            for var stored in try SqueezeReferenceFiles.load(owner) where !stored.local_hidden && !active.contains(stored.reference.recording_id) {
+                let uploadedExpired = stored.synced && stored.uploaded_at.map { Date().timeIntervalSince($0) >= 24 * 3600 } == true
+                let abandonedExpired = !stored.synced && !FileManager.default.fileExists(atPath: SqueezeReferenceFiles.source(owner, stored.reference.recording_id).path) && Date().timeIntervalSince1970 - stored.reference.created_at >= 72 * 3600
+                if uploadedExpired || abandonedExpired {
+                    stored.local_hidden = true; try SqueezeReferenceFiles.save(stored, owner: owner)
+                    let cache = SqueezeReferenceFiles.materialized(owner, stored.id)
+                    if FileManager.default.fileExists(atPath: cache.path) { try FileManager.default.removeItem(at: cache) }
+                }
+            }
+        }
         for folder in fullFolders {
             let ack = folder.appendingPathComponent("uploaded.json")
             if let modified = try? ack.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
@@ -667,6 +741,11 @@ final class AccountSession: ObservableObject {
                 let ids = await BackgroundUploads.shared.activeCaptureIDs()
                 guard let id = UUID(uuidString: String(folder.lastPathComponent.dropFirst(11))), !ids.contains(id) else { continue }
                 try FileManager.default.removeItem(at: folder)
+                if let owner = sourceOwnerDirectory {
+                    for var child in try SqueezeReferenceFiles.load(owner) where child.reference.recording_id == id && !child.materialized {
+                        child.local_hidden = true; try SqueezeReferenceFiles.save(child, owner: owner)
+                    }
+                }
             }
         }
     }
@@ -718,7 +797,7 @@ final class AccountSession: ObservableObject {
     private var hasEligibleAutomaticUpload: Bool {
         automaticUploads && hasBootstrapped && phase == .authorized && !isEndingSession &&
             !isDeletingCapture && !busy && retentionTask == nil && uploadTask == nil &&
-            (pendingCaptures.contains(where: { $0.uploadBlocked == nil && !$0.isExpired(at: Date()) }) ||
+            (pendingCaptures.contains(where: { $0.squeeze == nil && $0.uploadBlocked == nil && !$0.isExpired(at: Date()) }) ||
              (installation?.continuousRecordingContractVersion == 1 && !pendingFullFolders.isEmpty)) &&
             (retryUploadAt.map { $0 <= Date() } ?? true)
     }
@@ -838,6 +917,25 @@ final class AccountSession: ObservableObject {
         guard canDeleteLocalCapture, uploadTask == nil, retentionTask == nil,
               let owner = captureOwner else { return retryMessage }
         guard let capture = currentCaptures.first(where: { $0.id == id }) else { return nil }
+        if var stored = capture.squeeze {
+            guard let directory = sourceOwnerDirectory, stored.reference.end != nil else { return retryMessage }
+            isDeletingCapture = true
+            defer { isDeletingCapture = false; refreshFullRecordings(); kickUploads() }
+            guard !(await BackgroundUploads.shared.activeCaptureIDs()).contains(stored.reference.recording_id) else { return retryMessage }
+            if fromBackend {
+                guard installation?.developmentSession == true, installation?.squeezeReferenceContractVersion == 1, stored.synced, let api else { return "Wait for the source to sync with a compatible development server." }
+                do { try await authorized { try await api.deleteSqueeze(squeezeID: id, token: $0) } }
+                catch { return Self.deletionFailureMessage(error) }
+                stored.backend_excluded = true
+            }
+            stored.local_hidden = true
+            do {
+                try SqueezeReferenceFiles.save(stored, owner: directory)
+                let cache = SqueezeReferenceFiles.materialized(directory, id)
+                if FileManager.default.fileExists(atPath: cache.path) { try FileManager.default.removeItem(at: cache) }
+                return nil
+            } catch { return "Deletion saved incompletely. Source recording retained; please retry." }
+        }
         if fromBackend {
             guard supportsBackendVideoDeletion else { return ClientError.developmentRequired.message }
             guard capture.receipt?.clientCaptureID == id else { return "Wait for this video to sync, then try again." }

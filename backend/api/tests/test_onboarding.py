@@ -6,6 +6,7 @@ import json
 import os
 import tarfile
 import tempfile
+import subprocess
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 import multiprocessing
@@ -142,6 +143,176 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.client.put(path, headers=headers, json=doc).status_code, 422)
         doc["marked_location"]["latitude"] = 0; doc["id"] = str(uuid4())
         self.assertEqual(self.client.put(path, headers=headers, json=doc).status_code, 400)
+
+    def source_fixture(self, recording):
+        from app.squeeze_references import probe_frames
+        with tempfile.TemporaryDirectory() as scratch:
+            video=Path(scratch)/"source.mp4"
+            subprocess.run(["ffmpeg","-v","error","-nostdin","-f","lavfi","-i","testsrc2=size=96x72:rate=30:duration=8","-an","-c:v","libx264","-threads","1",str(video)],check=True,capture_output=True)
+            pts=probe_frames(video); data=video.read_bytes()
+        event=uuid4()
+        ref={"id":str(event),"recording_id":str(recording),"cleanup_session_id":None,"source":"primary","created_at":1000.0,"press":103.0,"release":104.0,"start":100.0,"end":107.0,"reason":None}
+        streams={name:name+".jsonl" for name in ["imu","poses","references","predictions","diagnostics"]}
+        manifest={"schema":"tmt-continuous-session-v1","session_id":f"continuous-{recording}","finalized":True,"audio":False,"clock":"system_uptime_seconds","start":100.0,"end":108.0,"created_at":1000.0,"cleanup_session_id":None,"reference_contract_version":1,"squeeze_entries":[ref],"streams":streams,
+            "video_parts":[{"file":"part.mp4","first":100.0,"last":100+pts[-1],"frames":len(pts),"frame_timestamps":[100+t for t in pts],"frame_pts":pts,"frame_clock_mapping":"encoded_pts_to_input_uptime_v1"}]}
+        payload={name:b"" for name in streams.values()};payload["part.mp4"]=data
+        for stream in ["imu","poses"]:
+            payload[stream+".jsonl"]=b"".join(json.dumps({"timestamp":t,"stream":stream,"value":1}).encode()+b"\n" for t in [99,100,103,107,108])
+        payload["references.jsonl"]=b"".join(json.dumps({"kind":kind,"phase":phase,"source":"primary","callback_uptime":time,"squeeze_id":str(event)}).encode()+b"\n" for kind,phase,time in [("squeeze_reference","press",103),("release_reference","release",104)])
+        payload["session.json"]=json.dumps(manifest).encode()
+        return event,payload,{n:{"size":len(data),"sha256":hashlib.sha256(data).hexdigest()} for n,data in payload.items()}
+
+    def send_source(self, credentials, recording, payload, files):
+        path=f"/api/v1/continuous/{recording}/transfer";headers=self.bearer(credentials)
+        response=self.client.post(path,headers=headers,json={"files":files});self.assertEqual(response.status_code,200,response.text)
+        for name,data in payload.items():
+            for index,offset in enumerate(range(0,len(data),4*1024*1024)):
+                response=self.client.put(path+f"/{name}/{index}",headers={**headers,"Content-Type":"application/octet-stream"},content=data[offset:offset+4*1024*1024]);self.assertEqual(response.status_code,200,response.text)
+        response=self.client.post(path+"/finish",headers=headers);self.assertEqual(response.status_code,202,response.text)
+        return response.json()
+
+    def development_credentials(self):
+        created=self.client.post("/api/v1/admin/development-keys",headers=self.admin_headers,json={"label":"Synthetic source test"})
+        self.assertEqual(created.status_code,201,created.text)
+        response=self.client.post("/api/v1/admin/development-enroll",json={"key":created.json()["key"]})
+        self.assertEqual(response.status_code,201,response.text)
+        return response.json()
+
+    def test_source_reference_archive_exclusion_and_derived_frame_map(self):
+        with patch.dict(os.environ,{"TMT_DEVELOPMENT_KEYS":"true"}):
+            credentials=self.development_credentials();headers=self.bearer(credentials);recording=uuid4()
+            event,payload,files=self.source_fixture(recording)
+            receipt=self.send_source(credentials,recording,payload,files)
+            metadata=self.client.get(f"/api/v1/continuous/{recording}/metadata",headers=headers)
+            self.assertEqual(metadata.status_code,200,metadata.text)
+            self.assertEqual(metadata.json()["bundle_sha256"],receipt["bundle_sha256"])
+            self.assertEqual(metadata.json()["squeezes"][0]["reference"]["id"],str(event))
+            copied=self.client.get(f"/api/v1/continuous/{recording}/files/part.mp4",headers=headers)
+            self.assertEqual(copied.content,payload["part.mp4"])
+            self.assertEqual(copied.headers["x-content-sha256"],files["part.mp4"]["sha256"])
+            other=self.bearer(self.enrolled())
+            self.assertEqual(self.client.get(f"/api/v1/continuous/{recording}/metadata",headers=other).status_code,404)
+            self.assertEqual(self.client.get("/api/v1/admin/recordings",headers=self.admin_headers).status_code,200)
+            exported=self.client.get(f"/api/v1/squeezes/{event}/files/manifest.json",headers=headers)
+            self.assertEqual(exported.status_code,200,exported.text)
+            manifest=exported.json()
+            self.assertEqual(manifest["video_frame_map"][0]["uptime"],100)
+            self.assertEqual(manifest["video_frame_map"][-1]["uptime"],107)
+            self.assertEqual(manifest["coverage"]["imu.jsonl"]["count"],3)
+            self.assertEqual(self.client.get(f"/api/v1/continuous/{recording}/metadata",headers=headers).json()['exclusion_state_sha256'],metadata.json()['exclusion_state_sha256'])
+            self.assertEqual(self.client.delete(f"/api/v1/squeezes/{event}",headers=other).status_code,403)
+            original=self.blob.objects.copy()
+            for _ in range(2):
+                r=self.client.delete(f"/api/v1/squeezes/{event}",headers=headers);self.assertEqual(r.status_code,200,r.text)
+            index=self.client.get("/api/v1/squeezes",headers=headers).json()["items"][0]
+            self.assertTrue(index["excluded"]);self.assertEqual(index["exclusion_revision"],1)
+            self.assertNotEqual(self.client.get(f"/api/v1/continuous/{recording}/metadata",headers=headers).json()['exclusion_state_sha256'],metadata.json()['exclusion_state_sha256'])
+            for name,data in payload.items(): self.assertEqual(self.blob.objects[f"continuous/{credentials['installation_id']}/{recording}/files/{name}"],data)
+            self.assertFalse(any(k.startswith('derived/') for k in self.blob.objects))
+            self.assertEqual(self.client.get(f"/api/v1/squeezes/{event}/files/video.mp4",headers=headers).status_code,404)
+            # Idempotent source replay cannot re-create a deleted event view.
+            self.send_source(credentials,recording,payload,files)
+            self.assertTrue(self.client.get("/api/v1/squeezes",headers=headers).json()["items"][0]["excluded"])
+
+    def test_source_parent_delete_preserves_independent_verified_clips(self):
+        from app.continuous_transfer import delete_full_now
+        with patch.dict(os.environ,{"TMT_DEVELOPMENT_KEYS":"true"}):
+            credentials=self.development_credentials();headers=self.bearer(credentials);recording=uuid4()
+            event,payload,files=self.source_fixture(recording)
+            self.send_source(credentials,recording,payload,files)
+            # Preservation happens before the source tombstone and any original deletion.
+            result=delete_full_now(recording,{"id":UUID(credentials["installation_id"])})
+            self.assertTrue(result["deleted"])
+            self.assertFalse(any(k.startswith('continuous/') for k in self.blob.objects))
+            self.assertTrue(any(k.startswith('derived/') for k in self.blob.objects))
+            response=self.client.get(f"/api/v1/squeezes/{event}/files/manifest.json",headers=headers)
+            self.assertEqual(response.status_code,200,response.text)
+            video=self.client.get(f"/api/v1/squeezes/{event}/files/video.mp4",headers=headers)
+            self.assertEqual(video.status_code,200)
+            self.assertEqual(hashlib.sha256(video.content).hexdigest(),video.headers['x-content-sha256'])
+            owner=credentials['installation_id']
+            admin_video=self.client.get(f"/api/v1/admin/squeezes/{owner}/{event}/files/video.mp4",headers=self.admin_headers)
+            self.assertEqual(admin_video.status_code,200,admin_video.text[:200])
+            self.assertEqual(admin_video.content,video.content)
+            tombstones=self.client.get('/api/v1/admin/recording-deletions',headers=self.admin_headers).json()['items']
+            self.assertEqual(tombstones[0]['recording_id'],str(recording))
+            with TestClient(app) as unauthenticated:
+                self.assertEqual(unauthenticated.get(f"/api/v1/admin/squeezes/{owner}/{event}/files/video.mp4",headers=headers).status_code,401)
+            self.assertEqual(self.client.delete(f"/api/v1/continuous/{recording}",headers=headers).status_code,200)
+
+    def test_source_parent_delete_failure_retains_source_and_returns_pending(self):
+        from app.continuous_transfer import delete_full_now
+        with patch.dict(os.environ,{"TMT_DEVELOPMENT_KEYS":"true"}):
+            credentials=self.development_credentials();headers=self.bearer(credentials);recording=uuid4()
+            event,payload,files=self.source_fixture(recording)
+            self.send_source(credentials,recording,payload,files)
+            original=self.blob.objects.copy()
+            with patch('app.continuous_transfer.schedule_parent_deletion') as schedule:
+                response=self.client.delete(f"/api/v1/continuous/{recording}",headers=headers)
+                self.assertEqual(response.status_code,202,response.text);schedule.assert_called_once()
+            with patch('app.squeeze_references.materialize',side_effect=RuntimeError('synthetic preservation failure')):
+                with self.assertRaises(RuntimeError): delete_full_now(recording,{"id":UUID(credentials['installation_id'])})
+            self.assertEqual(self.blob.objects,original)
+            self.assertEqual(self.client.get(f"/api/v1/continuous/{recording}/metadata",headers=headers).status_code,200)
+            with database() as c:
+                self.assertIsNone(c.execute("SELECT 1 FROM continuous_deletions WHERE recording_id=%s",(recording,)).fetchone())
+
+    def test_async_parent_delete_poll_stays_responsive_and_failure_keeps_source(self):
+        import time
+        from app import continuous_transfer as transfer
+        with patch.dict(os.environ,{"TMT_DEVELOPMENT_KEYS":"true"}):
+            credentials=self.development_credentials();headers=self.bearer(credentials);recording=uuid4()
+            _,payload,files=self.source_fixture(recording)
+            self.send_source(credentials,recording,payload,files)
+            entered,released=Event(),Event()
+            def blocked(*args):
+                entered.set()
+                if not released.wait(10): raise TimeoutError("test release")
+                raise RuntimeError("synthetic preservation failure")
+            with patch('app.squeeze_references.materialize',side_effect=blocked):
+                try:
+                    self.assertEqual(self.client.delete(f"/api/v1/continuous/{recording}",headers=headers).status_code,202)
+                    self.assertTrue(entered.wait(5))
+                    before=time.monotonic()
+                    self.assertEqual(self.client.delete(f"/api/v1/continuous/{recording}",headers=headers).status_code,202)
+                    self.assertLess(time.monotonic()-before,1)
+                finally:
+                    released.set()
+                    deadline=time.monotonic()+10
+                    while time.monotonic()<deadline:
+                        with transfer._delete_lock: running=any(id==recording for _,id in transfer._delete_jobs)
+                        if not running: break
+                        time.sleep(.01)
+                    self.assertFalse(running,"Deletion worker must finish before fixture teardown")
+            response=self.client.delete(f"/api/v1/continuous/{recording}",headers=headers)
+            self.assertEqual(response.status_code,409,response.text)
+            self.assertEqual(response.json()['detail']['code'],'source_preservation_failed')
+            self.assertEqual(self.client.get(f"/api/v1/continuous/{recording}/metadata",headers=headers).status_code,200)
+
+    def test_usb_full_source_resume_context_and_exclusions_match_wifi(self):
+        from tools.import_usb_episodes import import_continuous,import_context
+        with patch.dict(os.environ,{"TMT_DEVELOPMENT_KEYS":"true"}):
+            credentials=self.development_credentials();headers=self.bearer(credentials);installation=UUID(credentials['installation_id']);recording=uuid4()
+            event,payload,files=self.source_fixture(recording)
+            path=f"/api/v1/continuous/{recording}/transfer"
+            self.assertEqual(self.client.post(path,headers=headers,json={"files":files}).status_code,200)
+            self.assertEqual(self.client.put(path+'/imu.jsonl/0',headers={**headers,'Content-Type':'application/octet-stream'},content=payload['imu.jsonl']).status_code,200)
+            bundle=io.BytesIO()
+            with tarfile.open(fileobj=bundle,mode='w') as archive:
+                for name in ['session.json']+sorted(n for n in payload if n!='session.json'):
+                    entry=tarfile.TarInfo(name);entry.size=len(payload[name]);archive.addfile(entry,io.BytesIO(payload[name]))
+            for _ in range(2):
+                with patch('sys.stdin',io.TextIOWrapper(io.BytesIO(bundle.getvalue()))): import_continuous(installation,recording)
+            self.assertEqual(self.client.post(path,headers=headers,json={'files':files}).json()['complete'],True)
+            self.assertEqual(self.client.get('/api/v1/auth/me',headers=headers).json()['used_uploads'],1)
+            sid=str(uuid4())
+            walk={'id':sid,'revision':1,'name':'Synthetic walk','description':'','started_at':1,'started_uptime':1,'acknowledged_revision':0}
+            data=json.dumps({'walks':[walk],'excluded_squeezes':[str(event)]}).encode()
+            for _ in range(2):
+                with patch('sys.stdin',io.TextIOWrapper(io.BytesIO(data))): import_context(installation)
+            self.assertEqual(self.client.get(f'/api/v1/cleanup-sessions/{sid}',headers=headers).json()['name'],'Synthetic walk')
+            self.assertTrue(self.client.get('/api/v1/squeezes',headers=headers).json()['items'][0]['excluded'])
+            self.assertEqual(self.client.get(f'/api/v1/continuous/{recording}/files/part.mp4',headers=headers).content,payload['part.mp4'])
 
     def continuous_fixture(self, recording):
         streams = {n: n + ".jsonl" for n in ["imu", "poses", "references", "predictions", "diagnostics"]}

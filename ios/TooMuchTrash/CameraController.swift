@@ -435,6 +435,7 @@ final class ARVideoSegmentWriter {
         let error: String?
         var frameTimestamps: [TimeInterval] = []
         var geometry: EncodedFrameGeometry?
+        var framePresentationTimes: [Double]? = nil
     }
     private struct OpenSegment {
         let writer: AVAssetWriter
@@ -514,9 +515,10 @@ final class ARVideoSegmentWriter {
         let callback = onSegment
         open.writer.finishWriting {
             let failure = open.writer.status == .completed ? nil : (open.writer.error?.localizedDescription ?? "segment_encoding_failed")
-            callback?(Segment(url: open.url, firstTimestamp: open.first, lastTimestamp: open.last,
-                              frameCount: open.frames, error: failure, frameTimestamps: open.frameTimestamps,
-                              geometry: open.geometry))
+            var segment = Segment(url: open.url, firstTimestamp: open.first, lastTimestamp: open.last,
+                                  frameCount: open.frames, error: failure, frameTimestamps: open.frameTimestamps, geometry: open.geometry)
+            if failure == nil { segment.framePresentationTimes = Self.presentationTimes(open.url, count: open.frames) }
+            callback?(segment)
         }
     }
 
@@ -528,13 +530,35 @@ final class ARVideoSegmentWriter {
                            frameCount: open.frames, error: open.writer.error?.localizedDescription ?? "segment_encoding_failed", frameTimestamps: open.frameTimestamps))
     }
 
+    static func presentationTimes(_ url: URL, count: Int) -> [Double]? {
+        do {
+            let asset = AVURLAsset(url: url)
+            guard let track = asset.tracks(withMediaType: .video).first else { return nil }
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+            output.alwaysCopiesSampleData = false
+            guard reader.canAdd(output) else { return nil }
+            reader.add(output); guard reader.startReading() else { return nil }
+            var result: [Double] = []
+            while let sample = output.copyNextSampleBuffer() {
+                if CMSampleBufferGetNumSamples(sample) == 0 { continue }
+                result.append(CMSampleBufferGetPresentationTimeStamp(sample).seconds)
+            }
+            result.sort()
+            guard reader.status == .completed, result.count == count, result.allSatisfy(\.isFinite),
+                  zip(result, result.dropFirst()).allSatisfy({ $0 < $1 }) else { return nil }
+            return result
+        } catch { return nil }
+    }
+
     private func makeSegment(_ source: CVPixelBuffer, timestamp: TimeInterval) throws -> OpenSegment {
         let geometry = EncodedFrameGeometry(sourceWidth: CVPixelBufferGetWidth(source),
             sourceHeight: CVPixelBufferGetHeight(source), encodedWidth: encodedWidth, encodedHeight: encodedHeight)
         let url = directory.appendingPathComponent("segment-\(UUID().uuidString).mp4")
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: encodedWidth, AVVideoHeightKey: encodedHeight
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: encodedWidth, AVVideoHeightKey: encodedHeight,
+            AVVideoCompressionPropertiesKey: [AVVideoAllowFrameReorderingKey: false]
         ])
         input.expectsMediaDataInRealTime = true
         guard writer.canAdd(input) else { throw SegmentError.writer }
@@ -866,6 +890,7 @@ enum EpisodeVideoAssembler {
         let gaps: [Gap]
         let joins: [JoinTiming]
         let geometry: [EncodedFrameGeometry]
+        let videoFrameMap: [[String: Double]]?
     }
 
     /// Distinguish a sub-frame container join from a missing expected source
@@ -909,6 +934,8 @@ enum EpisodeVideoAssembler {
         var joins: [JoinTiming] = []
         var geometry: [EncodedFrameGeometry] = []
         var previousSegment: ARVideoSegmentWriter.Segment?
+        var nativeFrames: [Double] = []
+        var allFramesMapped = true
         for segment in segments.sorted(by: { $0.firstTimestamp < $1.firstTimestamp }) {
             guard segment.error == nil, segment.frameCount > 0 else { continue }
             let asset = AVURLAsset(url: segment.url)
@@ -916,10 +943,26 @@ enum EpisodeVideoAssembler {
             let trackRange = try await track.load(.timeRange)
             let duration = CMTimeGetSeconds(trackRange.duration)
             guard duration.isFinite, duration > 0 else { continue }
-            let actualStart = segment.firstTimestamp + CMTimeGetSeconds(trackRange.start)
-            let segmentEnd = actualStart + duration
-            let from = max(start, cursor, actualStart)
-            let to = min(end, segmentEnd)
+            let actualStart: Double, from: Double, to: Double, sourceStart: CMTime
+            if let pts = segment.framePresentationTimes, pts.count == segment.frameTimestamps.count {
+                guard let first = segment.frameTimestamps.indices.first(where: { segment.frameTimestamps[$0] >= start && segment.frameTimestamps[$0] > (nativeFrames.last ?? -.infinity) }),
+                      let last = segment.frameTimestamps.indices.last(where: { segment.frameTimestamps[$0] <= end }), first <= last else { continue }
+                actualStart = segment.frameTimestamps[first]
+                let cadence = segment.frameTimestamps.count > 1 ? (segment.lastTimestamp - segment.firstTimestamp) / Double(segment.frameTimestamps.count - 1) : 0
+                // Quantized container durations must not skip a real source frame or
+                // turn a sub-frame join into a missing-data interval.
+                from = previousSegment != nil && abs(actualStart - cursor) < cadence * 0.5 ? cursor : actualStart
+                let sourceEnd = last + 1 < pts.count ? pts[last + 1] : trackRange.end.seconds
+                to = from + sourceEnd - pts[first]
+                sourceStart = CMTime(seconds: pts[first], preferredTimescale: scale)
+                nativeFrames.append(contentsOf: segment.frameTimestamps[first...last])
+            } else {
+                allFramesMapped = false
+                actualStart = segment.firstTimestamp + CMTimeGetSeconds(trackRange.start)
+                from = max(start, cursor, actualStart)
+                to = min(end, actualStart + duration)
+                sourceStart = CMTimeAdd(trackRange.start, CMTime(seconds: from - actualStart, preferredTimescale: scale))
+            }
             guard to > from else { continue }
             if from > cursor {
                 if let previousSegment, cursor > start {
@@ -928,7 +971,6 @@ enum EpisodeVideoAssembler {
                     if join.classification != "subframe_container_join" { gaps.append(Gap(start: cursor, end: from)) }
                 } else { gaps.append(Gap(start: cursor, end: from)) }
             }
-            let sourceStart = CMTimeAdd(trackRange.start, CMTime(seconds: from - actualStart, preferredTimescale: scale))
             let range = CMTimeRange(start: sourceStart, duration: CMTime(seconds: to - from, preferredTimescale: scale))
             try destination.insertTimeRange(range, of: track, at: CMTime(seconds: from - start, preferredTimescale: scale))
             if let mapping = segment.geometry, !geometry.contains(mapping) { geometry.append(mapping) }
@@ -958,7 +1000,9 @@ enum EpisodeVideoAssembler {
               intendedDuration.isFinite, exportedDuration + 0.1 >= intendedDuration else {
             throw ExportLimitError.oversizedOrTruncated
         }
-        return Result(url: output, gaps: gaps, joins: joins, geometry: geometry)
+        let outputPTS = allFramesMapped && !nativeFrames.isEmpty ? ARVideoSegmentWriter.presentationTimes(output, count: nativeFrames.count) : nil
+        let mapping = outputPTS.map { pts in zip(pts, nativeFrames).map { ["pts": $0.0, "uptime": $0.1] } }
+        return Result(url: output, gaps: gaps, joins: joins, geometry: geometry, videoFrameMap: mapping)
     }
 }
 
@@ -979,6 +1023,8 @@ final class EpisodeCaptureEngine: @unchecked Sendable {
     private var alphaEnabled = true
     private var cleanupSessionID: UUID?
     private var shadowLog: FileHandle?
+    private var sourceReferenceMode = true
+    func configureSourceReferences(_ enabled: Bool) { state.async { if self.continuous == nil { self.sourceReferenceMode = enabled } } }
     private var continuous: ContinuousCapture?
     private var finishingContinuous: [ContinuousCapture] = []
     var onAlpha: (([String: Any]) -> Void)?
@@ -1124,9 +1170,11 @@ final class EpisodeCaptureEngine: @unchecked Sendable {
 
     func press(_ source: String, at timestamp: TimeInterval) {
         state.async {
-            guard self.active, self.ready, let window = self.scheduler.press(source, at: timestamp) else { return }
+            guard self.active, self.ready else { return }
+            if self.continuous?.acceptsSqueezes == true { self.publish("Recording squeeze reference"); return }
+            guard let window = self.scheduler.press(source, at: timestamp) else { return }
             do {
-                let journal = try EpisodeJournal(ownerDirectory: self.ownerDirectory, window: window, cleanupSessionID: self.cleanupSessionID, fullSessionRecordingID: self.continuous?.id)
+                let journal = try EpisodeJournal(ownerDirectory: self.ownerDirectory, window: window, cleanupSessionID: self.cleanupSessionID, fullSessionRecordingID: self.continuous?.requestedStop == nil ? self.continuous?.id : nil)
                 self.journals[window.id] = journal
                 let samples = self.accelerometer.snapshot(from: window.start, through: timestamp).map(\.value) +
                     self.gyroscope.snapshot(from: window.start, through: timestamp).map(\.value) +
@@ -1215,7 +1263,7 @@ final class EpisodeCaptureEngine: @unchecked Sendable {
         }
         latestMotion[sample.stream.rawValue] = sample
         for journal in allContinuous {
-            do { try journal.append(sample, stream: "imu", time: sample.timestamp) }
+            do { try journal.append(sample, stream: "imu", time: sample.timestamp, sampleStream: sample.stream.rawValue) }
             catch { onContinuousStatus?(continuous != nil, "Sensor write failed; partial full recording retained.") }
         }
         for window in scheduler.pending + Array(pendingExports.values) {
@@ -1285,22 +1333,35 @@ final class EpisodeCaptureEngine: @unchecked Sendable {
                     return
                 }
                 do {
-                    self.continuous = try ContinuousCapture(owner: self.ownerDirectory, start: ProcessInfo.processInfo.systemUptime, cleanupSessionID: self.cleanupSessionID, modelEnabled: self.alphaEnabled)
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let journal = try ContinuousCapture(owner: self.ownerDirectory, start: now - 3, cleanupSessionID: self.cleanupSessionID, modelEnabled: self.alphaEnabled, requestedStart: now, referencesEnabled: self.sourceReferenceMode)
+                    for sample in self.accelerometer.snapshot(from: now - 3, through: now).map(\.value) + self.gyroscope.snapshot(from: now - 3, through: now).map(\.value) + self.attitude.snapshot(from: now - 3, through: now).map(\.value) {
+                        try journal.append(sample, stream: "imu", time: sample.timestamp, sampleStream: sample.stream.rawValue)
+                    }
+                    for sample in self.poses.snapshot(from: now - 3, through: now).map(\.value) { try journal.append(sample, stream: "poses", time: sample.timestamp) }
+                    for part in self.segments where part.lastTimestamp >= now - 3 { try journal.segment(part) }
+                    self.continuous = journal
                     self.onContinuousStatus?(true, "Full recording active")
                 } catch { self.onContinuousStatus?(false, "Could not start full recording: \(error.localizedDescription)") }
             } else {
-                let end = ProcessInfo.processInfo.systemUptime
-                self.camera.onFrameQueue {
-                    self.writer.finishCurrent()
-                    self.state.async { self.stopContinuous(at: end, reason: "user_stop") }
-                }
+                guard let journal = self.continuous, journal.requestedStop == nil else { return }
+                do {
+                    let end = try journal.requestStop(at: ProcessInfo.processInfo.systemUptime)
+                    self.state.asyncAfter(deadline: .now() + max(0, end - ProcessInfo.processInfo.systemUptime)) {
+                        guard self.continuous === journal else { return }
+                        self.camera.onFrameQueue {
+                            self.writer.finishCurrent()
+                            self.state.async { self.stopContinuous(at: end, reason: "user_stop") }
+                        }
+                    }
+                } catch { self.onContinuousStatus?(true, "Could not preserve squeeze metadata; recording retained.") }
             }
         }
     }
     func reference(source: String, phase: String, time: Double) {
         state.async {
             for journal in self.allContinuous {
-                do { try journal.event(["source": source, "phase": phase, "callback_uptime": time, "kind": phase == "press" ? "squeeze_reference" : phase == "release" ? "release_reference" : "cancel_reference"], stream: "references") }
+                do { try journal.reference(source: source, phase: phase, time: time) }
                 catch { self.onContinuousStatus?(self.continuous != nil, "Reference event write failed; partial data retained.") }
             }
         }
@@ -1557,6 +1618,7 @@ final class EpisodeCameraController: ObservableObject {
         if !value.runsModel { alphaFlash?.cancel(); alphaEvent = "" }
     }
     func setCleanupSession(_ id: UUID?) { engine?.setCleanupSession(id) }
+    func configureSourceReferences(_ enabled: Bool) { engine?.configureSourceReferences(enabled) }
     @Published private(set) var session: ARSession?
     @Published private(set) var isReady = false
     @Published private(set) var permissionDenied = false

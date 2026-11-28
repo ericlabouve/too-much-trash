@@ -76,6 +76,28 @@ final class APIContractTests: XCTestCase {
         XCTAssertEqual(transport.connectionResets, 1)
     }
 
+    func testParentDeletePollsPreservationAndVerifiesFinalIdentity() async throws {
+        let transport = ScriptedTransport(), id = UUID()
+        let live = try api(transport)
+        transport.replies = [
+            .init(status: 202, json: "{\"recording_id\":\"\(id)\",\"preserving\":true,\"deleted\":false}"),
+            .init(status: 200, json: "{\"recording_id\":\"\(id)\",\"deleted\":true}")]
+        try await live.deleteContinuous(recordingID: id, token: "test-access")
+        XCTAssertEqual(transport.requests.count, 2)
+        XCTAssertTrue(transport.requests.allSatisfy { $0.httpMethod == "DELETE" })
+    }
+
+    func testSqueezeExclusionRequiresMatchingAcknowledgement() async throws {
+        let transport = ScriptedTransport(), id = UUID()
+        let client = try api(transport)
+        transport.replies = [.init(status: 200, json: "{\"squeeze_id\":\"\(UUID())\",\"excluded\":true}")]
+        do { try await client.deleteSqueeze(squeezeID: id, token: "test-access"); XCTFail("Wrong squeeze accepted") }
+        catch { XCTAssertEqual(error as? ClientError, .invalidResponse) }
+        transport.replies = [.init(status: 200, json: "{\"squeeze_id\":\"\(id)\",\"excluded\":true}")]
+        try await client.deleteSqueeze(squeezeID: id, token: "test-access")
+        XCTAssertEqual(transport.requests.last?.url?.path, "/api/v1/squeezes/\(id.uuidString)")
+    }
+
     func testContinuousUploadResumesAndHandlesEmptySensorJournals() async throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)

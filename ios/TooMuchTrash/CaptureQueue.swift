@@ -16,6 +16,8 @@ struct QueuedCapture: Codable, Identifiable, Equatable {
     var episodeDirectory: String?
     var isIncomplete: Bool?
     var fullSessionRecordingID: UUID?
+    var squeeze: StoredSqueeze?
+    var isSynced: Bool { receipt != nil || squeeze?.synced == true }
 
     func isExpired(at now: Date) -> Bool {
         let start = receipt == nil ? createdAt : uploadConfirmedAt
@@ -175,7 +177,6 @@ final class CaptureQueue: ObservableObject {
         return files.filter { file in
             (file.pathExtension.lowercased() == "mov" && !tracked.contains(file.standardizedFileURL)) ||
                 (file.lastPathComponent.hasPrefix("episode-") && !episodeFolders.contains(file.standardizedFileURL)) ||
-                (file.lastPathComponent.hasPrefix("continuous-") && !FileManager.default.fileExists(atPath: file.appendingPathComponent("uploaded.json").path)) ||
                 (file.lastPathComponent.hasPrefix("rolling-") && (try? FileManager.default.contentsOfDirectory(atPath: file.path).isEmpty) == false)
         }.count
     }

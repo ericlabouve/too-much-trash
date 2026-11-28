@@ -68,7 +68,7 @@ final class WatchBridge: NSObject, WCSessionDelegate {
         applyPendingCleanup()
         let key = Self.scoreKey(owner)
         let score = WatchScore(defaults: .standard, key: key).observe(account.currentCaptures.map(\.id))
-        let synced = WatchScore(defaults: .standard, key: key + ".synced").observe(account.currentCaptures.filter { $0.receipt != nil }.map(\.id))
+        let synced = WatchScore(defaults: .standard, key: key + ".synced").observe(account.currentCaptures.filter { $0.isSynced }.map(\.id))
         let clips = account.currentCaptures
         let latest = clips.max { ($0.createdAt ?? .distantPast) < ($1.createdAt ?? .distantPast) }
         var payload: [String: Any] = ["authorized": true, "score": score,
@@ -84,7 +84,7 @@ final class WatchBridge: NSObject, WCSessionDelegate {
         }
         if let latest {
             payload["latestID"] = latest.id.uuidString
-            payload["latestSynced"] = latest.receipt?.clientCaptureID == latest.id
+            payload["latestSynced"] = latest.isSynced
             if let created = latest.createdAt { payload["latestAt"] = created.timeIntervalSince1970 }
         }
         if let reachable = account.watchServerReachable { payload["serverReachable"] = reachable }

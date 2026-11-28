@@ -576,3 +576,11 @@ and an idempotent DELETE retry. Ordinary squeeze captures, walk metadata and
 cumulative usage counters are preserved. The `continuous_deletions` table belongs
 to the same unmerged revision 008; an already-upgraded development DB needs its
 idempotent `CONTINUOUS_DELETIONS_SQL` addendum after backup.
+
+
+Full-source squeeze references add `squeeze_reference_contract_version: 1` to
+`/auth/me`. See [source recordings](source-recordings.md) for native frame maps,
+archive/reviewer reads, exclusions, dependency-preserving deletion and USB imports.
+These additions remain in the single unmerged migration 008. A development DB
+already at 008 must receive only `SQUEEZE_REFERENCES_SQL` after a backup; do not
+downgrade it or edit any merged migration.

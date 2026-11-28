@@ -50,6 +50,8 @@ private final class StubAPI: CollectorAPI {
     var developmentSession = false
     var developmentVideoDeleteVersion: Int?
     var developmentContinuousDeleteVersion: Int?
+    var squeezeReferenceContractVersion: Int?
+    var deletedSqueezeIDs: [UUID] = []
     var deletedFullIDs: [UUID] = []
     var videoDeleteError: ClientError?
     var deletedVideoIDs: [UUID] = []
@@ -83,6 +85,7 @@ private final class StubAPI: CollectorAPI {
         return Installation(installationID: confirmedID ?? id, installationName: "Test iPhone",
                             quotaBytes: 1000000, quotaUploads: 10, usedBytes: 0, usedUploads: 0, mediaContractVersion: 1,
                             episodeContractVersion: episodeSupported ? 1 : nil,
+                            squeezeReferenceContractVersion: squeezeReferenceContractVersion,
                             developmentContinuousDeleteVersion: developmentContinuousDeleteVersion,
                             resumableEpisodeContractVersion: resumableEpisodeSupported ? 1 : nil, developmentSession: developmentSession,
                             developmentVideoDeleteVersion: developmentVideoDeleteVersion)
@@ -125,6 +128,10 @@ private final class StubAPI: CollectorAPI {
         resumableChunkLimits[episodeID] = chunkLimit
         try await beforeResumableUpload?(episodeID)
         return try await uploadEpisode(directory: directory, episodeID: episodeID, token: token, progress: progress)
+    }
+    func deleteSqueeze(squeezeID: UUID, token: String) async throws {
+        deletedSqueezeIDs.append(squeezeID)
+        if let videoDeleteError { throw videoDeleteError }
     }
     func deleteContinuous(recordingID: UUID, token: String) async throws {
         deletedFullIDs.append(recordingID)
@@ -1161,5 +1168,85 @@ extension OnboardingTests {
         let succeeded = await session.deleteFullRecording(full.id, fromBackend: true)
         XCTAssertNil(succeeded); XCTAssertFalse(FileManager.default.fileExists(atPath: full.directory.path))
         XCTAssertEqual(api.deletedFullIDs, [full.id, full.id])
+    }
+}
+
+
+extension OnboardingTests {
+    func testDerivedSqueezeUsesParentReceiptAndLocalDeletionKeepsRawSource() async throws {
+        let api = StubAPI(), vault = MemoryVault(), root = queueDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try seed(api, vault)
+        let queue = CaptureQueue(directory: root), session = try account(api, vault, queue: queue)
+        await session.bootstrap()
+        let owner = try XCTUnwrap(session.sourceOwnerDirectory)
+        let source = try ContinuousCapture(owner: owner, start: 7)
+        try source.reference(source: "primary", phase: "press", time: 10)
+        try source.reference(source: "primary", phase: "release", time: 12)
+        try source.stop(at: 15, pending: [], reason: "test")
+        XCTAssertTrue(try source.finishIfReady())
+        session.refreshFullRecordings()
+        let id = source.squeezes[0].id
+        XCTAssertEqual(session.currentCaptures.map(\.id), [id])
+        XCTAssertEqual(session.pendingCaptures.map(\.id), [id])
+        XCTAssertTrue(queue.captures.isEmpty) // No duplicate video upload queue.
+        let receipt = ContinuousReceipt(recording_id: source.id, bundle_sha256: "test", size_bytes: 1, complete: true)
+        try JSONEncoder().encode(receipt).write(to: source.directory.appendingPathComponent("uploaded.json"))
+        session.refreshFullRecordings()
+        XCTAssertTrue(session.currentCaptures[0].isSynced)
+        XCTAssertTrue(session.pendingCaptures.isEmpty)
+        let raw = try Data(contentsOf: source.directory.appendingPathComponent("references.jsonl"))
+        let deleted = await session.deleteLocalCapture(id)
+        XCTAssertTrue(deleted)
+        XCTAssertTrue(session.currentCaptures.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: source.directory.appendingPathComponent("references.jsonl")), raw)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.directory.path))
+        session.refreshFullRecordings()
+        XCTAssertTrue(session.currentCaptures.isEmpty)
+        XCTAssertTrue(try SqueezeReferenceFiles.load(owner)[0].local_hidden)
+    }
+
+    func testDerivedBackendExclusionRetainsSourceAndWaitsForAcknowledgement() async throws {
+        let api = StubAPI(), vault = MemoryVault(), root = queueDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        api.developmentSession = true; api.developmentVideoDeleteVersion = 1; api.squeezeReferenceContractVersion = 1
+        try seed(api, vault)
+        let queue = CaptureQueue(directory: root), session = try account(api, vault, queue: queue)
+        await session.bootstrap()
+        let owner = try XCTUnwrap(session.sourceOwnerDirectory), source = try ContinuousCapture(owner: owner, start: 7)
+        try source.reference(source: "primary", phase: "press", time: 10)
+        try source.reference(source: "primary", phase: "release", time: 12)
+        try source.stop(at: 15, pending: [], reason: "test"); XCTAssertTrue(try source.finishIfReady())
+        let id = source.squeezes[0].id
+        let receipt = ContinuousReceipt(recording_id: source.id, bundle_sha256: "test", size_bytes: 1, complete: true)
+        try JSONEncoder().encode(receipt).write(to: source.directory.appendingPathComponent("uploaded.json"))
+        session.refreshFullRecordings()
+        api.videoDeleteError = .network
+        let failed = await session.deleteCaptureHereAndBackend(id)
+        XCTAssertNotNil(failed); XCTAssertEqual(session.currentCaptures.count, 1)
+        api.videoDeleteError = nil
+        let deleted = await session.deleteCaptureHereAndBackend(id)
+        XCTAssertNil(deleted); XCTAssertTrue(session.currentCaptures.isEmpty)
+        let stored = try XCTUnwrap(SqueezeReferenceFiles.load(owner).first)
+        XCTAssertTrue(stored.backend_excluded); XCTAssertTrue(stored.local_hidden)
+        XCTAssertEqual(api.deletedSqueezeIDs, [id, id])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.directory.appendingPathComponent("references.jsonl").path))
+    }
+
+    func testFailedDependentMaterializationRetainsFullSource() async throws {
+        let api = StubAPI(), vault = MemoryVault(), root = queueDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try seed(api, vault)
+        let queue = CaptureQueue(directory: root), session = try account(api, vault, queue: queue)
+        await session.bootstrap()
+        let owner = try XCTUnwrap(session.sourceOwnerDirectory), source = try ContinuousCapture(owner: owner, start: 7)
+        try source.reference(source: "primary", phase: "press", time: 10)
+        try source.reference(source: "primary", phase: "release", time: 12)
+        try source.stop(at: 15, pending: [], reason: "test"); XCTAssertTrue(try source.finishIfReady())
+        session.refreshFullRecordings()
+        let failure = await session.deleteFullRecording(source.id, fromBackend: false)
+        XCTAssertNotNil(failure)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.directory.path))
+        XCTAssertTrue(api.deletedFullIDs.isEmpty)
     }
 }
