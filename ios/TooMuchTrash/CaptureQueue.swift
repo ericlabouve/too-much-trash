@@ -15,6 +15,9 @@ struct QueuedCapture: Codable, Identifiable, Equatable {
     var uploadBlocked: String?
     var episodeDirectory: String?
     var isIncomplete: Bool?
+    var fullSessionRecordingID: UUID?
+    var squeeze: StoredSqueeze?
+    var isSynced: Bool { receipt != nil || squeeze?.synced == true }
 
     func isExpired(at now: Date) -> Bool {
         let start = receipt == nil ? createdAt : uploadConfirmedAt
@@ -153,7 +156,8 @@ final class CaptureQueue: ObservableObject {
         var next = captures
         next.append(QueuedCapture(id: id, filename: "video.mp4", origin: origin.absoluteString,
                                   installationID: installationID, createdAt: Date(), sizeBytes: total,
-                                  episodeDirectory: relative, isIncomplete: !complete))
+                                  episodeDirectory: relative, isIncomplete: !complete,
+                                  fullSessionRecordingID: (manifest["full_session_recording_id"] as? String).flatMap(UUID.init(uuidString:))))
         try persist(next)
     }
 

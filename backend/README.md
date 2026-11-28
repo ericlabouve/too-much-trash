@@ -24,7 +24,9 @@ The public site is at `http://localhost:8080`, the gated admin portal is at `htt
 The token is saved at `backend/.secrets/admin-token`; only its SHA-256 hash is mounted in the API container. The directory is ignored by Git. Open the portal and paste the token on `/unlock`. To rotate it, run the tool with `--rotate` and recreate the API container with `docker compose up -d --force-recreate api`. Rotation ends existing sessions. This is a temporary shared admin gate, not passkey authentication. The portal issues single-use invites, edits upload quotas for unused invites and active regular installations, and revokes installation access. Development installations track usage without a storage or upload count quota. Collector uploads, status and downloads require enrollment credentials; the public API rejects admin routes.
 
 With the local development stack running, a Mac operator with Docker access can
-copy finalized episodes from a trusted, unlocked iPhone connected by USB.
+copy finalized episodes, full recordings and cleanup metadata from a trusted,
+unlocked iPhone connected by USB. See [source recordings](source-recordings.md)
+for squeeze references, deletion preservation and receipt reconciliation.
 Use the development installation ID from the dashboard and the exact collector
 origin stored on the phone.
 

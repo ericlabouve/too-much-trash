@@ -45,6 +45,9 @@ tests.Blob = RealBlob
 suite = unittest.TestSuite(tests.OnboardingTests(name) for name in (
     'test_keyed_upload_retries_lookup_and_quota',
     'test_end_session_is_self_only_retryable_and_retains_media',
+    'test_source_reference_archive_exclusion_and_derived_frame_map',
+    'test_source_parent_delete_preserves_independent_verified_clips',
+    'test_usb_full_source_resume_context_and_exclusions_match_wifi',
 ))
 result = unittest.TextTestRunner(verbosity=2).run(suite)
 raise SystemExit(0 if result.wasSuccessful() else 1)
